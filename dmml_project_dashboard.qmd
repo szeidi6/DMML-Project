@@ -1,0 +1,519 @@
+---
+title: "Football Player Value Prediction"
+author: "Leila Nagy, Márton Szeidemann"
+date: "2025-12-02"
+format:
+    dashboard: default
+theme: minty # There are several other themes available, see https://quarto.org/docs/dashboards/theming.html#overview or https://bootswatch.com/
+---
+
+```{python}
+# | include: false
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split, KFold, GridSearchCV, RandomizedSearchCV
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import (
+    confusion_matrix,
+    ConfusionMatrixDisplay,
+)
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from scipy.stats import randint, uniform, loguniform
+import matplotlib.pyplot as plt
+from sklearn.ensemble import RandomForestRegressor
+from xgboost import XGBRegressor
+from sklearn.multioutput import MultiOutputRegressor
+import seaborn as sns
+
+df = pd.read_csv("https://raw.githubusercontent.com/szeidi6/DMML-Project/main/players_3120.csv")
+
+raw = df.copy()
+
+overall_cols = ["Overall rating", "Potential"]
+attacking_cols = ["Crossing", "Finishing", "Heading accuracy", "Short passing", "Volleys"]
+skill_cols = ["Dribbling","Curve", "FK Accuracy", "Long passing", "Ball control"]
+movement_cols = ["Acceleration", "Sprint speed", "Agility", "Reactions", "Balance"]
+power_cols = ["Shot power", "Jumping", "Stamina", "Strength", "Long shots"]
+mentality_cols = ["Aggression", "Interceptions", "Att. Position", "Vision", "Penalties", "Composure"]
+defending_cols = ["Defensive awareness", "Standing tackle", "Sliding tackle"]
+goalkeeping_cols = ["GK Diving", "GK Handling", "GK Kicking", "GK Positioning", "GK Reflexes"]
+
+string_rating_cols = overall_cols + attacking_cols + skill_cols + movement_cols + power_cols + mentality_cols + defending_cols + goalkeeping_cols
+
+def convert_rating(rating):
+    if type(rating) == int:
+        return rating
+    rating = rating.replace(" ", "")
+    if "+" in rating:
+        base, plus = rating.split("+")
+        return int(base) + int(plus)
+    if "-" in rating:
+        base, minus = rating.split("-")
+        return int(base) - int(minus)
+    return int(rating)
+
+for col in string_rating_cols:
+    df[col] = df[col].apply(convert_rating)
+
+def size_to_num(stat):
+    stat = stat.replace(" ", "")
+    stat1, stat2 = stat.split("/")
+    stat1_num = stat1[:-2]
+    return int(stat1_num)
+
+df["Height_cm"] = df["Height"].apply(size_to_num)
+df["Weight_kg"] = df["Weight"].apply(size_to_num)
+
+def split_team_contract(team_contract): 
+    team, contract = team_contract.split("\n")
+    contract = contract.replace(" ", "")
+    if contract[-6:] == "Onloan": 
+        contract = contract[:-6]
+        loan_end_date, loan_end_year = contract.split(",")
+        return team, np.nan, int(loan_end_year), True, False 
+    elif contract == "Free": 
+        return team, np.nan, np.nan, False, True 
+    elif len(contract) == 4:
+        return team, np.nan, int(contract), False, False
+    else:
+        contract_start, contract_end = contract.split("~")
+        return team, int(contract_start), int(contract_end), False, False
+
+df[["Team", "Contract start", "Contract end", "Is on loan", "Is free agent"]] = df["Team & Contract"].apply(lambda x: pd.Series(split_team_contract(x)))
+
+df[["Team", "Contract start", "Contract end", "Is on loan", "Is free agent"]].info()
+
+def price_to_num(value):
+    if value.endswith("M"):
+        return float(value[1:-1])*(10**6)
+    elif value.endswith("K"):
+        return float(value[1:-1])*(10**3)
+    else:
+        return float(0)
+
+df["Value in euros"] = df["Value"].apply(price_to_num)
+df["Wage in euros"] = df["Wage"].apply(price_to_num)
+df["Release clause in euros"] = df["Release clause"].apply(price_to_num)
+
+df["Is right footed"] = (df["foot"] == "Right")
+print(df["Is right footed"].dtype)
+
+df["Is active"] = df["Is free agent"] | (df["Contract end"] >=2024)
+print(df["Is active"].dtype)
+
+df["Is GK"] = (df["Best position"] == "GK")
+
+def is_point(data):
+  for i in data:
+    if i==".":
+      return False
+  return True
+
+def count_positions(row):
+    parts = row.split()
+    positions = [p for p in parts if p.isupper() & is_point(p)]
+    return len(positions)
+
+df['count pos'] = df['name'].apply(count_positions)
+
+df["Unknown contract start"] = df["Contract start"].isna()
+df["Unknown contract end"] = df["Contract end"].isna()
+
+cols_to_fill = ["Contract start", "Contract end"]
+df[cols_to_fill] = df[cols_to_fill].fillna(0).astype(int)
+
+bool_cols = [col for col in df.columns if df[col].dtype == bool]
+print(bool_cols)
+
+df[bool_cols] = df[bool_cols].astype(int)
+
+le_team = LabelEncoder()
+le_position = LabelEncoder()
+df['Team_encoded'] = le_team.fit_transform(df['Team'])
+df['Best_position_encoded'] = le_position.fit_transform(df['Best position'])
+
+def split_gk_fieldplayer_stats(df, position_col='Best position'):
+    combo_cols = [col for col in df.columns if "/" in col]  #megkeresi a / jelet tartalmazó oszlopokat
+    for col in combo_cols:
+        field_col, gk_col = col.split(" / ")
+        gk_col = "GK " + gk_col #A kapusokra vonatkozó oszlopokhoz írjuk hozzá, hogy GK, pl. Pace van kapusoknak és mezőnyjátékosoknak is
+        df[field_col] = np.where(df[position_col] != "GK", df[col], 0) #új oszlopokat hoz létre/felülírja azokat az oszlopokat, amik már szerepelnek
+        df[gk_col] = np.where(df[position_col] == "GK", df[col], 0)
+    return df
+df = split_gk_fieldplayer_stats(df, position_col='Best position')
+
+df1 = df.drop(columns = ["Team", "Best position", "Value", "Wage", "Release clause", "Height", "Weight", "Team & Contract", "name", "ID", "foot", "Unnamed: 64", "Pace / Diving", "Shooting / Handling", "Passing / Kicking", "Dribbling / Reflexes", "Defending / Pace"])
+```
+
+# Abstract
+
+## Row
+
+### Column {width=40%}
+
+::: {.card title="Football Player Value Prediction" height="30%"}
+
+__In this project, we aimed to predict the market value, wage and release clause of football players from all around the world based on several kinds of stats.__
+
+We chose a dataset from Kaggle, called [Football Player Statistics dataset.](https://www.kaggle.com/datasets/yorkyong/football-player-statistics){target="_blank"} It contains 65 features about 3120 football players. After data cleaning, EDA, and separating our three target values from the dataset, we trained machine learning regression models to predict our main target variable, which was the __market value__ of players. We also trained a multioutput model to predict __market value, wage and release clause__ at the same time. Before training, we separated a test dataset, which we did not use during training. On this test set, our models received high [R2 scores](https://en.wikipedia.org/wiki/Coefficient_of_determination), especially regarding market value.
+
+The source code is available [in this GitHub repository.](https://github.com/szeidi6/DMML-Project){target="_blank"}
+
+:::
+
+### Column {width=60%}
+
+#### Row {height=25%}
+
+```{python}
+# | content: valuebox
+# | title: "Total Players"
+# | width: 50%
+
+dict(color="light", value=f"{len(df)}")
+
+```
+
+```{python}
+# | content: valuebox
+# | title: "Total Features"
+# | width: 50%
+
+dict(color="info", value=f"{len(raw.columns)}")
+
+```
+
+#### Row
+
+```{python}
+import altair as alt
+
+age_groups = pd.cut(
+    df1['Age'],
+    bins=[15, 20, 25, 30, 35, 45],
+    labels=['16-20', '21-25', '26-30', '31-35', '36+']
+)
+
+money_stats = df1.groupby(age_groups)[[
+    'Value in euros',
+    'Release clause in euros'
+]].mean().reset_index()
+
+money_long = money_stats.melt(id_vars='Age', 
+                              value_vars=['Value in euros', 'Release clause in euros'],
+                              var_name='Type', 
+                              value_name='Amount')
+
+chart = alt.Chart(money_long).mark_bar().encode(
+    x=alt.X('Age:N', title='Age group'),
+    y=alt.Y('Amount:Q', title='Average (€)'),
+    color=alt.Color('Type:N', title='Típus'),
+    tooltip=['Age', 'Type', 'Amount']
+).properties(
+    width=600,
+    height=400,
+    title='Value / Release Clause for age groups'
+).interactive()
+
+chart
+```
+
+# Dataset & EDA {#D_EDA}
+
+## Row
+
+### Column {.tabset width=70%}
+
+::: {.card title="Raw dataset"}
+
+First 300 records (out of total `{python} len(df)`) of the raw dataset.
+
+```{python}
+from itables import show
+
+
+show(raw.head(300), style="width:100%;", paging=True, pageLength=20)
+```
+
+:::
+
+::: {.card title="Transformed dataset"}
+
+First 300 records (out of total `{python} len(df)`) of the dataset after some handy transformations we applied.
+
+```{python}
+from itables import show
+
+
+show(df1.head(300), style="width:100%;", paging=True, pageLength=20)
+```
+
+:::
+
+::: {.card title="Correlation Matrix"}
+
+In this visualization we can see the correlation matrix heatmap of some important features and the target variables. The main reason we separated three target variables is that they strongly correlate with each other.
+
+```{python}
+cols = ["Age", "Overall rating", "Potential", "Height_cm", "Weight_kg",
+        "Best overall", "Growth", "Wage in euros", "Release clause in euros", "Value in euros"]
+
+corr_matrix = df[cols].corr().reset_index().melt(id_vars='index')
+corr_matrix.columns = ['x', 'y', 'correlation']
+
+heatmap = alt.Chart(corr_matrix).mark_rect().encode(
+    x=alt.X('x:N', sort = cols, title=''),
+    y=alt.Y('y:N', sort = cols, title=''),
+    color=alt.Color('correlation:Q', scale=alt.Scale(scheme='redblue', domain=[-1, 1])),
+    tooltip=['x', 'y', 'correlation']
+).properties(
+    width=600,
+    height=600,
+    title='Correlation Matrix'
+)
+
+heatmap
+```
+
+:::
+
+::: {.card title="Age distribution"}
+
+This chart visualizes the distrubition of the age of players in the dataset. The dataset mostly contains currently active players, but it has some retired players as well with an age over 40.
+
+```{python}
+hist_data = pd.DataFrame({'Age': df['Age']})
+
+age_hist = alt.Chart(hist_data).mark_bar().encode(
+    alt.X('Age:Q', bin=alt.Bin(maxbins=20), title='Age'),
+    alt.Y('count():Q', title='Number of players'),
+    tooltip=['count():Q'] 
+).properties(
+    title='Age Distribution',
+    width=600,
+    height=400
+)
+
+age_hist
+```
+
+:::
+
+::: {.card title="Average wage in age groups"}
+
+```{python}
+tmp = df1.copy()
+
+bins = [15, 20, 25, 30, 35, 45]
+labels = ['16-20', '21-25', '26-30', '31-35', '36+']
+
+tmp['Age_group'] = pd.cut(tmp['Age'], bins=bins, labels=labels, right=True)
+
+age_wage = tmp.groupby('Age_group')['Wage in euros'].mean().reset_index()
+
+chart = (
+    alt.Chart(age_wage)
+    .mark_bar()
+    .encode(
+        x=alt.X('Age_group:N', title='Age group'),
+        y=alt.Y('Wage in euros:Q', title='Average Wage (€)'),
+        tooltip=['Age_group', 'Wage in euros']
+    )
+    .properties(
+        width=400,
+        height=350,
+        title='Average wage in age groups'
+    )
+    .interactive()
+)
+
+chart
+```
+
+:::
+
+::: {.card title="Overall rating, Wage & Market Value"}
+
+It is no surprise that the overall rating strongly infuences the market value and wage of players. However, there is a big difference between these two. Players (and their agents) agree in a salary with the club when they sign the contract, therefore, wage is a fixed amount of money. Market value is only an estimation made by finantial experts for example at [Transfermarkt.](https://www.transfermarkt.com/)
+
+```{python}
+chart1 = (
+    alt.Chart(df1)
+    .mark_circle(size=60, opacity=0.6)
+    .encode(
+        x=alt.X('Overall rating:Q', title='Overall Rating'),
+        y=alt.Y('Wage in euros:Q', title='Wage (€)'),
+        tooltip=['Overall rating', 'Wage in euros']
+    )
+    .properties(
+        width=350,
+        height=350,
+        title="Overall Rating & Wage"
+    )
+)
+
+# Második scatterplot: Overall rating vs Value
+chart2 = (
+    alt.Chart(df1)
+    .mark_circle(size=60, opacity=0.6, color='orange')
+    .encode(
+        x=alt.X('Overall rating:Q', title='Overall Rating'),
+        y=alt.Y('Value in euros:Q', title='Market Value (€)'),
+        tooltip=['Overall rating', 'Value in euros']
+    )
+    .properties(
+        width=350,
+        height=350,
+        title="Overall rating & Market value"
+    )
+)
+
+# Két plot egymás mellé fűzése
+(chart1 | chart2).interactive()
+```
+
+:::
+
+
+### Column {.tabset width=30%}
+
+::: {.card title="Raw Features"}
+
+* _name:_ Player's name. After the name, the playable positions of the player are listed
+* _Age:_ Player's age.  
+* _Overall rating:_ Overall score representing the abilities of the player.  
+* _Potential:_ Potential of becoming a high rated player in the future.  
+* _Team & Contract:_ Club/team and contract information. It is encoded in this column whether the player is on loan or free agent.
+* _ID:_ Internal player identifier.  
+* _Height:_ Player height (cm/foot & inch).  
+* _Weight:_ Player weight (kg/lbs).  
+* _foot:_ Preferred foot (Left/Right).  
+* _Best overall:_ Best overall rating recorded.  
+* _Best position:_ Player's most effective/primary position.  
+* _Growth:_ Change in rating (improvement potential or recent change).  
+* _Value:_ Estimated market value (as provided in dataset).  
+* _Wage:_ Player wage/salary (as provided in dataset).  
+* _Release clause:_ Contract release clause amount (if available).  
+* _Total attacking:_ Sum of attacking attribute scores.  
+    * _Crossing:_ Ability to deliver accurate crosses.  
+    * _Finishing:_ Ability to finish goal-scoring chances.  
+    * _Heading Accuracy:_ Accuracy and effectiveness of headers.  
+    * _Short Passing:_ Accuracy of short passes.  
+    * _Volleys:_ Skill when striking the ball from the air.
+* _Total skill_: Sum of skill attribute scores.
+    * _Dribbling:_ Ball control and ability to beat opponents.  
+    * _Curve:_ Ability to curve the ball in shots or passes.  
+    * _FK Accuracy:_ Free kick accuracy.  
+    * _Long Passing:_ Accuracy of long passes.  
+    * _Ball Control:_ Quality of first touch and ball control.  
+* _Total movement:_ Sum of movement attribute scores.  
+    * _Acceleration:_ How quickly the player can accelerate.  
+    * _Sprint Speed:_ Maximum sprinting speed.  
+    * _Agility:_ Quickness and nimbleness in changing direction.  
+    * _Reactions:_ Speed of reaction to events during the match.  
+    * _Balance:_ Stability under pressure or physical contact.  
+* _Total power:_ Sum of physical/power attribute scores.  
+    * _Shot Power:_ Strength behind shots.  
+    * _Jumping:_ Ability to win aerial duels.  
+    * _Stamina:_ Endurance over the duration of a match.  
+    * _Strength:_ Physical strength in duels and shielding the ball.  
+    * _Long Shots:_ Ability to score or threaten from distance.  
+* _Total mentality:_ Sum of mental attribute scores.  
+    * _Aggression:_ Intensity and assertiveness in challenges.  
+    * _Interceptions:_ Ability to read and intercept opposition passes.  
+    * _Positioning:_ Offensive positioning and sense of space.  
+    * _Vision:_ Ability to spot and play forward passes.  
+    * _Penalties:_ Penalty-taking skill.  
+    * _Composure:_ Calmness under pressure in game situations.  
+* _Total defending:_ Sum of defending attribute scores.  
+    * _Marking:_ Ability to mark and stay with opponents.  
+    * _Standing tackle:_ Effectiveness of standing tackles.  
+    * _Sliding tackle:_ Effectiveness of sliding tackles.  
+* _Total goalkeeping:_ Sum of goalkeeping scores (if applicable).  
+    * _GK Diving:_ Goalkeeper's diving ability.  
+    * _GK Handling:_ Goalkeeper's handling and catching.  
+    * _GK Kicking:_ Goalkeeper's kicking and distribution.  
+    * _GK Positioning:_ Goalkeeper's positional sense.  
+    * _GK Reflexes:_ Goalkeeper's reflex save ability.  
+* _Total stats:_ Sum/aggregate of all provided stat fields.  
+* _Base stats:_ Base stat total (unmodified attributes).  
+* _International reputation:_ Reputation on the international stage (rating).  
+* _Pace / Diving:_ Combined descriptor column (pace and diving summary).  
+* _Shooting / Handling:_ Combined descriptor column (shooting and handling summary).  
+* _Passing / Kicking:_ Combined descriptor column (passing and kicking summary).  
+* _Dribbling / Reflexes:_ Combined descriptor column (dribbling and reflexes summary).  
+* _Defending / Pace:_ Combined descriptor column (defending and pace summary).  
+* _Unnamed: 64:_ Empty or unnamed column (no meaningful data).
+:::
+
+::: {.card title="EDA & added features"}
+
+* We converted number-storing strings to numbers.
+* _Height in cm_, _Weight in kg_: We converted height and weight to numbers in cm and kg, respectively.
+* Storing information of the column _Team & Contract_ in more columns:
+    * _Team_
+    * _Contract start_, _Contract end_
+    * _Is on loan_: indicator representing whether the player is on loan
+    * _Is free agent_: indicator representing whether the player is free agent
+* _Value in euros_, _Wage in euros_, _Release clause in euros_: We converted our target variables into numbers.
+* _count pos_: Number of positions the player is able to play.
+* More indicators:
+    * _Is active_: whether the player has an active contract
+    * _Is GK_: whether the player is a goalkeeper
+    * _Unknown contract end_, _Unknown contract start_: whether these data are missing
+* We splited the combined columns at the end into two columns.
+:::
+
+# Modelling
+
+## Row
+
+### Column {width=60%}
+
+::: {.card title= "Main steps of modelling"}
+* __Data cleaning__ and __EDA__: Data cleaning means transforming the problematic columns into a usable form. EDA (Exploratory Data Analisis) is understanding the dataset, observing connections between columns, creating new columns that highlight useful information for our model. EDA includes creating statistical visualizations about the dataset. See details at [Dataset and EDA](#D_EDA)
+* __Model training__ and __Cross validation__: We trained multiple models using randomized search cross validation to optimize hyperparameters. We trained three kinds of models:
+    * _Random Forest Regressor_: predicting Market Value
+    * _XGBoost Regressor_: predicting Market Value
+    * _Multioutput XGBoost Regressor_: predicting all three target variables
+* __Evaluating__: We evaluated the performance of our models on the separated test dataset using three types of metrics, focusing on the R2 score.
+* __Model comparison__: We compared our results, the main conclusion is that the XGBoost Regressor was more ideal for our problem.
+:::
+
+### Column {width = 40%}
+
+```{python}
+# | content: valuebox
+# | title: "Best R2 for Market Value"
+# | height: 33%
+
+dict(
+    color="success",
+    icon="graph-up",
+    value=0.9871
+)
+```
+
+```{python}
+# | content: valuebox
+# | title: "Best R2 for Wage"
+# | height: 33%
+
+dict(
+    color="light",
+    icon="graph-up",
+    value=0.7879
+)
+```
+
+```{python}
+# | content: valuebox
+# | title: "Best R2 for Releae Clause"
+# | height: 33%
+
+dict(
+    color="warning",
+    icon="graph-up",
+    value=0.9709
+)
+```
